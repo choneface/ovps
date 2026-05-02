@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# ovps — thin CLI for working with a remote VPS that runs openclaw.
+# https://github.com/<your-user>/ovps
+
+set -euo pipefail
+
+# --- locate + load .env ---------------------------------------------------
+script_path="${BASH_SOURCE[0]}"
+while [[ -L "$script_path" ]]; do
+  script_path="$(readlink "$script_path")"
+done
+SCRIPT_DIR="$(cd "$(dirname "$script_path")" && pwd)"
+ENV_FILE="${OVPS_ENV:-$SCRIPT_DIR/.env}"
+# Load .env, but never override vars that are already set in the environment.
+if [[ -f "$ENV_FILE" ]]; then
+  while IFS= read -r _line || [[ -n "$_line" ]]; do
+    _line="${_line%$'\r'}"
+    [[ -z "$_line" || "$_line" =~ ^[[:space:]]*# ]] && continue
+    _line="${_line#export }"
+    _key="${_line%%=*}"; _val="${_line#*=}"
+    [[ -z "$_key" || "$_key" == "$_line" ]] && continue
+    if [[ -z "${!_key:-}" ]]; then
+      # strip optional surrounding quotes, then expand ${VAR} refs and ~
+      _val="${_val#\"}"; _val="${_val%\"}"
+      _val="${_val#\'}"; _val="${_val%\'}"
+      _val="$(eval "printf '%s' \"$_val\"")"
+      export "$_key=$_val"
+    fi
+  done < "$ENV_FILE"
+  unset _line _key _val
+fi
+
+: "${OVPS_HOST:?OVPS_HOST not set (copy .env.example to .env)}"
+: "${OVPS_USER:?OVPS_USER not set}"
+OVPS_PORT="${OVPS_PORT:-22}"
+OVPS_OC_DATA="${OVPS_OC_DATA:-/docker/openclaw-874u/data/.openclaw}"
+OVPS_OC_CONTAINER="${OVPS_OC_CONTAINER:-openclaw-874u-openclaw-1}"
+OVPS_OC_DATA_IN_CONTAINER="${OVPS_OC_DATA_IN_CONTAINER:-/data/.openclaw}"
+OVPS_SNAPSHOT_DIR="${OVPS_SNAPSHOT_DIR:-}"
+
+# --- auth setup -----------------------------------------------------------
+SSH_BASE_OPTS=(
+  -p "$OVPS_PORT"
+  -o StrictHostKeyChecking=accept-new
+  -o ServerAliveInterval=30
+)
+if [[ -n "${OVPS_KEY:-}" ]]; then
+  SSH_BASE_OPTS+=(-i "$OVPS_KEY")
+fi
+
+ssh_e_string() {
+  # Used as rsync's -e argument.
+  local s="ssh -p $OVPS_PORT -o StrictHostKeyChecking=accept-new"
+  [[ -n "${OVPS_KEY:-}" ]] && s+=" -i $OVPS_KEY"
+  printf '%s' "$s"
+}
+
+with_auth() {
+  # Prepend sshpass invocation if a password is configured (and no key).
+  if [[ -n "${OVPS_PASSWORD:-}" && -z "${OVPS_KEY:-}" ]]; then
+    if ! command -v sshpass >/dev/null; then
+      echo "ovps: sshpass required for password auth — install with 'brew install sshpass'" >&2
+      exit 1
+    fi
+    SSHPASS="$OVPS_PASSWORD" sshpass -e "$@"
+  else
+    "$@"
+  fi
+}
+
+ssh_run() {
+  with_auth ssh "${SSH_BASE_OPTS[@]}" "${OVPS_USER}@${OVPS_HOST}" "$@"
+}
+
+ssh_run_tty() {
+  with_auth ssh -t "${SSH_BASE_OPTS[@]}" "${OVPS_USER}@${OVPS_HOST}" "$@"
+}
+
+rsync_run() {
+  with_auth rsync -avz -e "$(ssh_e_string)" "$@"
+}
+
+# --- path expansion -------------------------------------------------------
+# `oc:foo/bar` → `<OVPS_OC_DATA>/foo/bar`
+# `oc:`        → `<OVPS_OC_DATA>` (no trailing slash)
+expand_oc() {
+  local p="$1"
+  if [[ "$p" == oc:* ]]; then
+    local rest="${p#oc:}"
+    rest="${rest#/}"
+    if [[ -z "$rest" ]]; then
+      printf '%s' "$OVPS_OC_DATA"
+    else
+      printf '%s/%s' "$OVPS_OC_DATA" "$rest"
+    fi
+  else
+    printf '%s' "$p"
+  fi
+}
+
+# Same, but for the path as seen *inside* the openclaw container.
+expand_oc_container() {
+  local p="$1"
+  if [[ "$p" == oc:* ]]; then
+    local rest="${p#oc:}"
+    rest="${rest#/}"
+    if [[ -z "$rest" ]]; then
+      printf '%s' "$OVPS_OC_DATA_IN_CONTAINER"
+    else
+      printf '%s/%s' "$OVPS_OC_DATA_IN_CONTAINER" "$rest"
+    fi
+  else
+    printf '%s' "$p"
+  fi
+}
+
+# Quote a string for safe inclusion inside a remote single-quoted shell command.
+shquote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+remote_path_for_rsync() {
+  # Turns "oc:foo" into "user@host:/abs/foo" for rsync.
+  local p
+  p="$(expand_oc "$1")"
+  printf '%s@%s:%s' "$OVPS_USER" "$OVPS_HOST" "$p"
+}
+
+# --- subcommands ----------------------------------------------------------
+cmd_help() {
+  cat <<'EOF'
+ovps — remote VPS / openclaw helper
+
+USAGE
+  ovps <command> [args...]
+
+COMMANDS
+  push <local> <remote>           rsync local → VPS (remote may use oc: prefix)
+  pull <remote> <local>           rsync VPS → local
+  sync [subpath]                  mirror oc:[subpath] into $OVPS_SNAPSHOT_DIR
+  exec <cmd...>                   run a command on the VPS host
+  oc <cmd...>                     run a command inside the openclaw container
+  cat <oc-path>                   print a remote file
+  ls  <oc-path>                   list a remote directory
+  logs [-f] [container]           docker logs (default: openclaw container)
+  db <oc-db-path> <sql>           query a SQLite db inside the container (json out)
+  skill push <local-dir> [--agent <id>]
+                                  rsync a skill into the global or per-agent skills dir
+  shell                           open an interactive ssh session
+  config                          print resolved config (creds masked)
+  help                            this message
+
+PATHS
+  Prefix any remote path with `oc:` to expand to $OVPS_OC_DATA, e.g.
+    oc:workspace-weekendercrix/USER.md
+  Inside `ovps db` and `ovps oc`, `oc:` expands to the in-container mount.
+
+SECURITY
+  Auth is configured in .env (password via sshpass, or SSH key path).
+  Prefer keys. If you use a password, never commit .env.
+EOF
+}
+
+cmd_config() {
+  local masked_pw=""
+  if [[ -n "${OVPS_PASSWORD:-}" ]]; then masked_pw="***set***"; fi
+  cat <<EOF
+OVPS_HOST=$OVPS_HOST
+OVPS_USER=$OVPS_USER
+OVPS_PORT=$OVPS_PORT
+OVPS_KEY=${OVPS_KEY:-}
+OVPS_PASSWORD=$masked_pw
+OVPS_OC_DATA=$OVPS_OC_DATA
+OVPS_OC_CONTAINER=$OVPS_OC_CONTAINER
+OVPS_OC_DATA_IN_CONTAINER=$OVPS_OC_DATA_IN_CONTAINER
+OVPS_SNAPSHOT_DIR=${OVPS_SNAPSHOT_DIR:-<unset>}
+ENV_FILE=$ENV_FILE
+EOF
+}
+
+cmd_exec() {
+  [[ $# -gt 0 ]] || { echo "usage: ovps exec <cmd...>" >&2; exit 2; }
+  ssh_run "$@"
+}
+
+cmd_oc() {
+  [[ $# -gt 0 ]] || { echo "usage: ovps oc <cmd...>" >&2; exit 2; }
+  # Args are joined into a single shell command (like `ssh user@host cmd...` does).
+  # Whole-arg `oc:` prefixes get rewritten to the in-container path.
+  local parts=() a
+  for a in "$@"; do parts+=("$(expand_oc_container "$a")"); done
+  local cmd="${parts[*]}"
+  ssh_run "docker exec -i $(shquote "$OVPS_OC_CONTAINER") sh -lc $(shquote "$cmd")"
+}
+
+cmd_cat() {
+  [[ $# -eq 1 ]] || { echo "usage: ovps cat <oc-path>" >&2; exit 2; }
+  local p; p="$(expand_oc "$1")"
+  ssh_run "cat $(shquote "$p")"
+}
+
+cmd_ls() {
+  [[ $# -ge 1 ]] || { echo "usage: ovps ls <oc-path>" >&2; exit 2; }
+  local p; p="$(expand_oc "$1")"
+  shift
+  ssh_run "ls $* $(shquote "$p")"
+}
+
+cmd_push() {
+  [[ $# -eq 2 ]] || { echo "usage: ovps push <local> <remote>" >&2; exit 2; }
+  local src="$1" dst; dst="$(remote_path_for_rsync "$2")"
+  rsync_run "$src" "$dst"
+}
+
+cmd_pull() {
+  [[ $# -eq 2 ]] || { echo "usage: ovps pull <remote> <local>" >&2; exit 2; }
+  local src; src="$(remote_path_for_rsync "$1")"
+  local dst="$2"
+  rsync_run "$src" "$dst"
+}
+
+cmd_sync() {
+  [[ -n "$OVPS_SNAPSHOT_DIR" ]] || { echo "ovps: OVPS_SNAPSHOT_DIR not set in .env" >&2; exit 2; }
+  local sub="${1:-}"
+  local remote_abs; remote_abs="$(expand_oc "oc:$sub")"
+  local kind
+  kind=$(ssh_run "if [ -d $(shquote "$remote_abs") ]; then echo dir; elif [ -f $(shquote "$remote_abs") ]; then echo file; else echo missing; fi")
+  case "$kind" in
+    dir)
+      local local_dest="$OVPS_SNAPSHOT_DIR${sub:+/$sub}"
+      mkdir -p "$local_dest"
+      local src="${OVPS_USER}@${OVPS_HOST}:${remote_abs%/}/"
+      rsync_run --delete "$src" "$local_dest/"
+      ;;
+    file)
+      local local_dest="$OVPS_SNAPSHOT_DIR/$sub"
+      mkdir -p "$(dirname "$local_dest")"
+      local src="${OVPS_USER}@${OVPS_HOST}:${remote_abs}"
+      rsync_run "$src" "$local_dest"
+      ;;
+    *)
+      echo "ovps sync: remote not found: $remote_abs" >&2; exit 1 ;;
+  esac
+}
+
+cmd_logs() {
+  local follow=""
+  if [[ "${1:-}" == "-f" ]]; then follow="-f"; shift; fi
+  local container="${1:-$OVPS_OC_CONTAINER}"
+  if [[ -n "$follow" ]]; then
+    ssh_run_tty "docker logs $follow --tail 200 $(shquote "$container")"
+  else
+    ssh_run "docker logs --tail 200 $(shquote "$container")"
+  fi
+}
+
+cmd_db() {
+  [[ $# -ge 2 ]] || { echo "usage: ovps db <oc-db-path> <sql>" >&2; exit 2; }
+  local db_path; db_path="$(expand_oc_container "$1")"
+  shift
+  local sql="$*"
+  # Run via python3 inside the container; output JSON rows.
+  local py
+  py=$(cat <<'PY'
+import json, sqlite3, sys, os
+db = sys.argv[1]
+sql = sys.argv[2]
+if not os.path.exists(db):
+    sys.stderr.write(f"ovps db: file not found in container: {db}\n")
+    sys.exit(1)
+conn = sqlite3.connect(db)
+conn.row_factory = sqlite3.Row
+cur = conn.execute(sql)
+if cur.description:
+    rows = [dict(r) for r in cur.fetchall()]
+    print(json.dumps(rows, indent=2, default=str))
+else:
+    conn.commit()
+    print(json.dumps({"rowcount": cur.rowcount}))
+PY
+)
+  # Pass python source on stdin, db path + sql as argv.
+  local remote_cmd="docker exec -i $(shquote "$OVPS_OC_CONTAINER") python3 - $(shquote "$db_path") $(shquote "$sql")"
+  printf '%s' "$py" | ssh_run "$remote_cmd"
+}
+
+cmd_skill() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    push) cmd_skill_push "$@" ;;
+    *) echo "usage: ovps skill push <local-dir> [--agent <id>]" >&2; exit 2 ;;
+  esac
+}
+
+cmd_skill_push() {
+  local local_dir="" agent=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --agent) agent="$2"; shift 2 ;;
+      *) local_dir="$1"; shift ;;
+    esac
+  done
+  [[ -n "$local_dir" && -d "$local_dir" ]] || {
+    echo "ovps: skill push needs a local directory" >&2; exit 2;
+  }
+  local skill_name; skill_name="$(basename "$(cd "$local_dir" && pwd)")"
+  local remote
+  if [[ -n "$agent" ]]; then
+    remote="oc:workspace-${agent}/skills/${skill_name}/"
+  else
+    remote="oc:skills/${skill_name}/"
+  fi
+  local dst; dst="$(remote_path_for_rsync "$remote")"
+  # Ensure remote parent exists.
+  local parent; parent="$(expand_oc "${remote%/*}")"
+  ssh_run "mkdir -p $(shquote "$parent")"
+  rsync_run --delete "$local_dir/" "$dst"
+  echo "ovps: pushed $skill_name → $remote"
+}
+
+cmd_shell() {
+  ssh_run_tty
+}
+
+# --- dispatch -------------------------------------------------------------
+main() {
+  local sub="${1:-help}"; shift || true
+  case "$sub" in
+    help|-h|--help) cmd_help ;;
+    config)         cmd_config ;;
+    exec)           cmd_exec "$@" ;;
+    oc)             cmd_oc "$@" ;;
+    cat)            cmd_cat "$@" ;;
+    ls)             cmd_ls "$@" ;;
+    push)           cmd_push "$@" ;;
+    pull)           cmd_pull "$@" ;;
+    sync)           cmd_sync "$@" ;;
+    logs)           cmd_logs "$@" ;;
+    db)             cmd_db "$@" ;;
+    skill)          cmd_skill "$@" ;;
+    shell)          cmd_shell ;;
+    *) echo "ovps: unknown command '$sub' (try 'ovps help')" >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
